@@ -1,7 +1,7 @@
 {
   "name": "雪の夜の窓",
   "short_name": "雪の窓",
-  "description": "窓から雪の降る夜の街をながめるピクセルアートアニメーション",
+  "description": "雪の降る夜の部屋で、レコードプレーヤーから好きな音楽を流せるピクセルアートの音楽プレーヤー",
   "start_url": "./",
   "scope": "./",
   "display": "fullscreen",
