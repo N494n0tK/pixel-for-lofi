@@ -90,8 +90,11 @@
     const flutG = ac.createGain(); flutG.gain.value = 0.00004;
     wow.connect(wowG).connect(delay.delayTime);
     flut.connect(flutG).connect(delay.delayTime);
-    src.connect(dry);
-    src.connect(hp); hp.connect(lp).connect(warm).connect(shaper).connect(delay).connect(wet);
+    // 入り口は2つ：ふつうの再生（audio 要素）と、切れ目のないループ（メモリに読み込んだ曲）
+    const inG = ac.createGain(), elG = ac.createGain(), bufG = ac.createGain();
+    src.connect(elG); elG.connect(inG); bufG.connect(inG);
+    inG.connect(dry);
+    inG.connect(hp); hp.connect(lp).connect(warm).connect(shaper).connect(delay).connect(wet);
     dry.connect(music); wet.connect(music);
     const analyser = ac.createAnalyser(); analyser.fftSize = 512; analyser.smoothingTimeConstant = 0.6;
     const master = ac.createGain();
@@ -113,7 +116,7 @@
     wind.connect(wlp).connect(windAmt).connect(windG).connect(master);
     master.connect(ac.destination);
     [wow, flut, crackle, wind, lfo, lfo2].forEach((n) => n.start());
-    A = { ac, music, dry, wet, crackleG, windG, analyser, master, data: new Uint8Array(analyser.frequencyBinCount) };
+    A = { ac, music, dry, wet, elG, bufG, crackleG, windG, analyser, master, data: new Uint8Array(analyser.frequencyBinCount) };
     applyVinyl(); applyAmbient();
     return A;
   }
@@ -190,6 +193,95 @@
   }
 
   // ------------------------------------------------------------ transport
+  // ループ（1曲リピート、または全曲リピートで棚に1曲だけ）のときは、
+  // 針の上げ下ろしをせず、切れ目なくそのまま頭に戻して回し続ける。
+  const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+  const loopMode = () => prefs.repeat === 'one' || (prefs.repeat === 'all' && tracks.length === 1);
+  const MAX_DECODE_SEC = 600; // これより長い曲はメモリに読み込まず、audio 要素のループで鳴らす
+
+  // 切れ目のないループ用：曲をまるごとメモリに読み込み、Web Audio でサンプル単位でループさせる
+  let bufNode = null, bufActive = false, bufT0 = 0, bufOff = 0, lockP = null;
+  function decodeTrack(t) {
+    if (!t || t.buffer) return Promise.resolve(t && t.buffer);
+    if (t.decoding) return t.decoding;
+    if (t.noDecode || (t.duration && t.duration > MAX_DECODE_SEC) || t.file.size > 150 * 1024 * 1024) return Promise.resolve(null);
+    const a = ensureAudio();
+    if (!a) return Promise.resolve(null);
+    t.decoding = t.file.arrayBuffer()
+      .then((ab) => new Promise((res, rej) => {
+        const p = a.ac.decodeAudioData(ab, res, rej);
+        if (p && p.then) p.then(res, rej);
+      }))
+      .then((b) => { t.buffer = b; t.decoding = null; return b; })
+      .catch(() => { t.noDecode = true; t.decoding = null; return null; });
+    return t.decoding;
+  }
+  const curBuf = () => (cur >= 0 && tracks[cur] ? tracks[cur].buffer : null);
+  // 今の再生位置と曲の長さ（どちらの入り口で鳴っていても同じように読める）
+  function pos() {
+    const b = curBuf();
+    if (bufActive && b) {
+      if (!bufNode) return bufOff;
+      const p = A.ac.currentTime - bufT0 + bufOff, d = b.duration;
+      return bufNode.loop ? ((p % d) + d) % d : clamp(p, 0, d);
+    }
+    return el.currentTime || 0;
+  }
+  function dur() {
+    const b = curBuf();
+    if (bufActive && b) return b.duration;
+    return (isFinite(el.duration) && el.duration) || (tracks[cur] && tracks[cur].duration) || 0;
+  }
+  function startBuffer(offset, when) {
+    const b = curBuf();
+    stopBuffer(true);
+    const n = A.ac.createBufferSource();
+    n.buffer = b; n.loop = loopMode();
+    n.connect(A.bufG);
+    const at = when || A.ac.currentTime, d = b.duration;
+    const off = ((offset % d) + d) % d;
+    n.onended = () => { if (n === bufNode && !n.stopped) onTrackEnd(); };
+    n.start(at, off);
+    bufNode = n; bufActive = true; bufT0 = at; bufOff = off;
+    return n;
+  }
+  function stopBuffer(keepActive) {
+    if (bufNode) {
+      bufOff = pos();
+      bufNode.stopped = true;
+      try { bufNode.stop(); } catch (e) { /* noop */ }
+      bufNode.disconnect();
+      bufNode = null;
+    }
+    if (!keepActive) bufActive = false;
+  }
+  // audio 要素で鳴っている途中に、読み込みが終わったら切れ目なしの再生へ乗り換える（50ms で重ねて切り替え）
+  function switchToBuffer(my) {
+    if (my !== seq || !playing || busy || bufActive || !curBuf() || !loopMode() || !A) return;
+    const ac = A.ac, when = ac.currentTime + 0.06;
+    startBuffer(el.currentTime + 0.06 * (el.playbackRate || 1), when);
+    A.bufG.gain.cancelScheduledValues(ac.currentTime);
+    A.bufG.gain.setValueAtTime(0, when); A.bufG.gain.linearRampToValueAtTime(1, when + 0.05);
+    A.elG.gain.cancelScheduledValues(ac.currentTime);
+    A.elG.gain.setValueAtTime(1, when); A.elG.gain.linearRampToValueAtTime(0, when + 0.05);
+    setTimeout(() => {
+      if (bufActive) el.pause();
+      A.elG.gain.cancelScheduledValues(0); A.elG.gain.value = 1;
+    }, 220);
+  }
+  // リピートの設定や棚の枚数が変わったとき
+  function applyLoop() {
+    const lm = loopMode();
+    el.loop = lm;
+    if (bufNode && bufNode.loop !== lm) {
+      const p = pos();
+      bufT0 = A.ac.currentTime; bufOff = p;
+      bufNode.loop = lm; // ループをやめたら、最後まで鳴ってから次の曲へ
+    }
+    if (!lm) lockP = null;
+    if (lm && cur >= 0) { const my = seq; decodeTrack(tracks[cur]).then(() => switchToBuffer(my)); }
+  }
+
   const hasNext = (dir) => nextIndex(dir) >= 0;
   function rebuildOrder() {
     order = tracks.map((_, i) => i);
@@ -201,8 +293,8 @@
   function nextIndex(dir) {
     if (!tracks.length) return -1;
     if (order.length !== tracks.length) rebuildOrder();
-    const pos = order.indexOf(cur);
-    let p = pos + dir;
+    const p0 = order.indexOf(cur);
+    let p = p0 + dir;
     if (p >= order.length || p < 0) {
       if (prefs.repeat === 'off') return -1;
       p = (p + order.length) % order.length;
@@ -211,13 +303,17 @@
   }
 
   function cue(i) {
+    stopBuffer();
     cur = i;
+    lockP = null;
     const t = tracks[i];
     el.src = t.url;
+    el.loop = loopMode();
     el.currentTime = 0;
     deck.progress = 0;
     deck.color = t.label;
     deck.sleeve = t.sleeve; deck.sleeveId++;
+    if (loopMode()) decodeTrack(t);
     updateSession();
     renderCard(); renderList();
   }
@@ -225,18 +321,30 @@
   // 針を盤に落として鳴らしはじめる（タップの中で呼ぶこと：iPhone はタップの中でしか再生を始められない）
   async function needleDown(from) {
     const my = ++seq;
-    ensureAudio();
+    const a = ensureAudio();
+    const t = tracks[cur];
     playing = true; busy = true;
     deck.playing = true;
     const fromRest = deck.arm === 'rest';
     deck.arm = 'play'; deck.lift = true;
-    deck.progress = el.duration ? from / el.duration : 0;
+    const d = dur();
+    deck.progress = loopMode() && lockP !== null ? lockP : d ? from / d : 0;
     fadeMusic(0, 0.02);
-    try { el.playbackRate = 1; await el.play(); } catch (e) {
-      if (my !== seq) return;
-      playing = false; busy = false; deck.playing = false; deck.lift = true;
-      toast('再生できませんでした。もう一度タップしてください');
-      renderCard(); return;
+    el.loop = loopMode();
+    const useBuf = !!(a && loopMode() && t.buffer);
+    if (useBuf) {
+      el.pause();
+      stopBuffer();
+      bufActive = true; bufOff = from;
+    } else {
+      stopBuffer();
+      if (a) { a.elG.gain.cancelScheduledValues(0); a.elG.gain.value = 1; }
+      try { el.playbackRate = 1; await el.play(); } catch (e) {
+        if (my !== seq) return;
+        playing = false; busy = false; deck.playing = false; deck.lift = true;
+        toast('再生できませんでした。もう一度タップしてください');
+        renderCard(); return;
+      }
     }
     renderCard(); updateSession();
     await wait(fromRest ? 1100 : 450);
@@ -245,11 +353,21 @@
     await wait(420);
     if (my !== seq) return;
     sfx('drop');
-    try { el.currentTime = from; } catch (e) { /* noop */ }
-    if (A && prefs.vinyl) { rampRate(0.82, 1, 420); A.crackleG.gain.setTargetAtTime(0.12, A.ac.currentTime, 0.2); }
+    if (useBuf) {
+      const now = a.ac.currentTime;
+      a.bufG.gain.cancelScheduledValues(now); a.bufG.gain.setValueAtTime(1, now);
+      const n = startBuffer(from);
+      if (prefs.vinyl) { n.playbackRate.setValueAtTime(0.82, now); n.playbackRate.linearRampToValueAtTime(1, now + 0.42); }
+    } else {
+      try { el.currentTime = from; } catch (e) { /* noop */ }
+      if (A && prefs.vinyl) rampRate(0.82, 1, 420);
+    }
+    if (A && prefs.vinyl) A.crackleG.gain.setTargetAtTime(0.12, A.ac.currentTime, 0.2);
     fadeMusic(1, A && prefs.vinyl ? 0.12 : 0.05);
     busy = false;
     if (!A) el.volume = 1;
+    // まだ読み込み中だった曲は、読み込めしだい切れ目なしの再生へ乗り換える
+    if (!useBuf && loopMode()) decodeTrack(t).then(() => switchToBuffer(my));
   }
 
   async function liftAndStop(toRest) {
@@ -259,14 +377,19 @@
     deck.lift = true;
     if (wasPlaying) {
       sfx('lift');
-      if (A && prefs.vinyl) { rampRate(1, 0.5, 650); fadeMusic(0, 0.22); A.crackleG.gain.setTargetAtTime(0, A.ac.currentTime, 0.15); await wait(650); }
-      else { fadeMusic(0, 0.05); await wait(160); }
+      if (A && prefs.vinyl) {
+        if (bufNode) { const now = A.ac.currentTime; bufNode.playbackRate.setValueAtTime(1, now); bufNode.playbackRate.linearRampToValueAtTime(0.5, now + 0.65); }
+        else rampRate(1, 0.5, 650);
+        fadeMusic(0, 0.22); A.crackleG.gain.setTargetAtTime(0, A.ac.currentTime, 0.15);
+        await wait(650);
+      } else { fadeMusic(0, 0.05); await wait(160); }
     }
     if (my !== seq) return;
     el.pause();
+    stopBuffer(true);
     try { el.playbackRate = 1; } catch (e) { /* noop */ }
     deck.playing = false;
-    if (toRest) deck.arm = 'rest';
+    if (toRest) { deck.arm = 'rest'; stopBuffer(); }
     busy = false;
     renderCard(); updateSession();
   }
@@ -274,7 +397,7 @@
   function play() {
     if (!tracks.length) { openPicker(); return; }
     if (cur < 0) cue(order.length ? order[0] : 0);
-    needleDown(el.currentTime || 0);
+    needleDown(pos());
   }
   function pause() { liftAndStop(false); }
   function togglePlay() { if (playing) pause(); else play(); }
@@ -298,34 +421,52 @@
   }
   function next() { const i = nextIndex(1); if (i >= 0) go(i, false); }
   function prev() {
-    if (el.currentTime > 3 && cur >= 0) { go(cur, false); return; }
+    if (pos() > 3 && cur >= 0) { go(cur, false); return; }
     const i = nextIndex(-1);
     if (i >= 0) go(i, false);
   }
   function seekTo(frac) {
-    if (!el.duration) return;
-    el.currentTime = frac * el.duration;
-    deck.progress = frac;
+    const d = dur();
+    if (!d) return;
+    const tt = clamp(frac, 0, 1) * d;
+    if (bufActive) {
+      if (bufNode && playing && !busy) {
+        const now = A.ac.currentTime;
+        A.bufG.gain.cancelScheduledValues(now);
+        A.bufG.gain.setValueAtTime(0, now + 0.004); A.bufG.gain.linearRampToValueAtTime(1, now + 0.03);
+        startBuffer(tt, now + 0.005);
+      } else bufOff = tt;
+    } else el.currentTime = tt;
+    if (!loopMode()) deck.progress = tt / d;
   }
 
-  // 曲の終わり：最後の溝でクリックが鳴ってから、次のレコードへ
-  el.addEventListener('ended', async () => {
+  // 曲の終わり：最後の溝でクリックが鳴ってから、次のレコードへ（ループ中はここに来ない）
+  async function onTrackEnd() {
     const my = ++seq;
+    if (loopMode()) {
+      // 念のため：ループのはずが終わってしまったら、そのまま頭から回す
+      if (bufActive && curBuf()) startBuffer(0); else { el.currentTime = 0; el.play().catch(() => {}); }
+      busy = false;
+      return;
+    }
+    busy = true;
+    deck.progress = 1;
+    stopBuffer();
     if (prefs.vinyl && A) {
       A.crackleG.gain.setTargetAtTime(0.16, A.ac.currentTime, 0.1);
       sfx('runout'); await wait(900); if (my !== seq) return;
       sfx('runout'); await wait(700); if (my !== seq) return;
     }
-    if (prefs.repeat === 'one') { el.currentTime = 0; deck.lift = true; deck.progress = 0; await wait(200); if (my === seq) needleDown(0); return; }
     const i = nextIndex(1);
     if (i < 0) { await liftAndStop(true); return; }
     deck.lift = true;
     el.pause();
     cue(i);
     needleDown(0);
-  });
+  }
+  el.addEventListener('ended', onTrackEnd);
   el.addEventListener('error', () => {
-    if (!el.getAttribute('src') || cur < 0) return;
+    if (!el.getAttribute('src') || cur < 0 || bufActive) return;
     const t = tracks[cur];
     toast(`「${t.title}」は再生できないファイルでした`);
     playing = false; busy = false; deck.playing = false; deck.lift = true;
@@ -359,6 +500,7 @@
     rebuildOrder();
     toast(`${files.length} 枚のレコードを棚に入れました`);
     if (cur < 0) cue(prefs.shuffle ? order[0] : first);
+    applyLoop();
     renderCard(); renderList();
     probeDurations();
     showCard(true);
@@ -595,7 +737,7 @@
   }
   el.addEventListener('loadedmetadata', () => {
     const t = tracks[cur];
-    if (t && isFinite(el.duration)) { t.duration = el.duration; renderList(); renderCard(); }
+    if (t && isFinite(el.duration) && !bufActive) { t.duration = el.duration; renderList(); renderCard(); }
   });
 
   // ------------------------------------------------------------ media session（ロック画面の操作）
@@ -620,7 +762,7 @@
     const h = (a, f) => { try { navigator.mediaSession.setActionHandler(a, f); } catch (e) { /* noop */ } };
     h('play', () => play()); h('pause', () => pause());
     h('nexttrack', () => next()); h('previoustrack', () => prev());
-    h('seekto', (d) => { if (el.duration && d.seekTime !== undefined) seekTo(d.seekTime / el.duration); });
+    h('seekto', (d) => { if (dur() && d.seekTime !== undefined) seekTo(d.seekTime / dur()); });
   }
 
   // ------------------------------------------------------------ UI
@@ -661,7 +803,8 @@
     repeatBtn.dataset.mode = prefs.repeat;
     repeatBtn.setAttribute('aria-pressed', String(prefs.repeat !== 'off'));
     repeatBtn.setAttribute('aria-label', { all: 'リピート：全曲', one: 'リピート：1曲', off: 'リピート：なし' }[prefs.repeat]);
-    tDur.textContent = fmt(t ? (el.duration || t.duration) : 0);
+    tDur.textContent = fmt(t ? dur() : 0);
+    renderTicker();
   }
 
   function renderList() {
@@ -698,7 +841,7 @@
   function removeTrack(i) {
     const t = tracks[i];
     const wasCur = i === cur;
-    if (wasCur) { seq++; el.pause(); fadeMusic(0, 0.02); playing = false; deck.playing = false; deck.lift = true; deck.arm = 'rest'; }
+    if (wasCur) { seq++; el.pause(); stopBuffer(); fadeMusic(0, 0.02); playing = false; deck.playing = false; deck.lift = true; deck.arm = 'rest'; }
     tracks.splice(i, 1);
     URL.revokeObjectURL(t.url); if (t.cover) URL.revokeObjectURL(t.cover);
     if (i < cur) cur--;
@@ -707,10 +850,11 @@
       if (tracks.length) cue(Math.min(i, tracks.length - 1));
       else { cur = -1; el.removeAttribute('src'); el.load(); deck.color = null; deck.sleeve = null; deck.sleeveId++; }
     }
+    applyLoop();
     renderCard(); renderList(); updateSession();
   }
   function clearAll() {
-    seq++; el.pause(); fadeMusic(0, 0.02);
+    seq++; el.pause(); stopBuffer(); fadeMusic(0, 0.02);
     playing = false; deck.playing = false; deck.lift = true; deck.arm = 'rest';
     tracks.splice(0).forEach((t) => { URL.revokeObjectURL(t.url); if (t.cover) URL.revokeObjectURL(t.cover); });
     cur = -1; el.removeAttribute('src'); el.load();
@@ -718,17 +862,44 @@
     rebuildOrder(); renderCard(); renderList(); updateSession();
   }
 
+  // 画面上部の曲名（パネルが隠れているあいだだけ出す。長い曲名はラジオの表示のように流れる）
+  const ticker = $('ticker'), tkText = $('tkText');
+  let tkTitle = null;
+  function renderTicker() {
+    const t = tracks[cur];
+    const show = !!t && card.classList.contains('hidden') && !crate.classList.contains('open') && !settingsEl.classList.contains('open');
+    ticker.classList.toggle('show', show);
+    ticker.classList.toggle('paused', !playing);
+    const title = t ? t.title : '';
+    if (title === tkTitle) return;
+    tkTitle = title;
+    ticker.classList.remove('scroll');
+    tkText.textContent = title;
+    ticker.setAttribute('aria-label', title ? `再生中：${title}（タップで操作パネル）` : '操作パネルを出す');
+    requestAnimationFrame(() => {
+      const w = tkText.scrollWidth;
+      if (w > screenEl.clientWidth - 56) {
+        const gap = '\u3000\u3000\u3000';
+        tkText.textContent = title + gap + title + gap;
+        ticker.style.setProperty('--tdur', `${Math.max(8, (w + 40) / 22)}s`);
+        ticker.classList.add('scroll');
+      }
+    });
+  }
+  ticker.addEventListener('click', () => showCard(true));
+
   // card の表示・自動で隠す
   let hideT = 0;
   function showCard(on) {
     card.classList.toggle('hidden', !on);
     clearTimeout(hideT);
     if (on) armHide();
+    renderTicker();
   }
   function armHide() {
     clearTimeout(hideT);
     hideT = setTimeout(() => {
-      if (tracks.length && playing && !crate.classList.contains('open') && !settingsEl.classList.contains('open')) card.classList.add('hidden');
+      if (tracks.length && playing && !crate.classList.contains('open') && !settingsEl.classList.contains('open')) { card.classList.add('hidden'); renderTicker(); }
       else armHide();
     }, 7000);
   }
@@ -739,11 +910,13 @@
     s.classList.add('open'); s.setAttribute('aria-hidden', 'false');
     scrim.classList.add('on');
     if (s === crate) renderList();
+    renderTicker();
   }
   function closeSheets(silent) {
     [crate, settingsEl].forEach((s) => { s.classList.remove('open'); s.setAttribute('aria-hidden', 'true'); });
     scrim.classList.remove('on');
     if (!silent) armHide();
+    renderTicker();
   }
   scrim.addEventListener('click', () => closeSheets());
   document.querySelectorAll('[data-close]').forEach((b) => b.addEventListener('click', () => closeSheets()));
@@ -754,7 +927,7 @@
   shuffleBtn.addEventListener('click', () => { prefs.shuffle = prefs.shuffle ? 0 : 1; rebuildOrder(); savePrefs(); renderCard(); toast(prefs.shuffle ? 'シャッフル：オン' : 'シャッフル：オフ'); });
   repeatBtn.addEventListener('click', () => {
     prefs.repeat = { all: 'one', one: 'off', off: 'all' }[prefs.repeat];
-    savePrefs(); renderCard();
+    savePrefs(); applyLoop(); renderCard();
     toast({ all: 'リピート：全曲', one: 'リピート：1曲', off: 'リピート：なし' }[prefs.repeat]);
   });
   $('crateBtn').addEventListener('click', () => openSheet(crate));
@@ -769,7 +942,7 @@
     seeking = true;
     const f = seek.value / 1000;
     seek.style.setProperty('--p', `${f * 100}%`);
-    tCur.textContent = fmt(f * (el.duration || 0));
+    tCur.textContent = fmt(f * dur());
   });
   seek.addEventListener('change', () => { seekTo(seek.value / 1000); seeking = false; });
 
@@ -799,7 +972,7 @@
 
   // 画面のタップ：レコードプレーヤー → 再生/一時停止、ジャケット → 棚、それ以外 → 操作パネルの表示切り替え
   screenEl.addEventListener('click', (e) => {
-    if (e.target.closest('#card, .sheet, #scrim, #toast')) return;
+    if (e.target.closest('#card, .sheet, #scrim, #toast, #ticker')) return;
     Scene.wake();
     const hit = Scene.hit(e.clientX, e.clientY);
     if (hit === 'deck') { ensureAudio(); if (tracks.length) { togglePlay(); showCard(true); } else openPicker(); return; }
@@ -812,8 +985,8 @@
   document.addEventListener('keydown', (e) => {
     if (e.target.closest && e.target.closest('input, textarea')) { if (e.key !== ' ') return; }
     if (e.key === ' ') { e.preventDefault(); ensureAudio(); togglePlay(); showCard(true); }
-    else if (e.key === 'ArrowRight' && !e.shiftKey && el.duration) { el.currentTime = Math.min(el.duration - 0.5, el.currentTime + 5); }
-    else if (e.key === 'ArrowLeft' && !e.shiftKey && el.duration) { el.currentTime = Math.max(0, el.currentTime - 5); }
+    else if (e.key === 'ArrowRight' && !e.shiftKey && dur()) { seekTo(Math.min(dur() - 0.5, pos() + 5) / dur()); }
+    else if (e.key === 'ArrowLeft' && !e.shiftKey && dur()) { seekTo(Math.max(0, pos() - 5) / dur()); }
     else if (e.key === 'n' || (e.key === 'ArrowRight' && e.shiftKey)) { ensureAudio(); next(); showCard(true); }
     else if (e.key === 'p' || (e.key === 'ArrowLeft' && e.shiftKey)) { ensureAudio(); prev(); showCard(true); }
     else if (e.key === 'Escape') closeSheets();
@@ -844,7 +1017,11 @@
   let lvl = 0, lvlMax = 0.25, lastUi = 0;
   function tick(now) {
     requestAnimationFrame(tick);
-    if (cur >= 0 && el.duration && !busy) deck.progress = el.currentTime / el.duration;
+    if (cur >= 0 && !busy) {
+      // ループ中は同じ溝を回り続ける（アームは止めたまま）
+      if (loopMode()) { if (lockP === null) lockP = deck.progress; deck.progress = lockP; }
+      else if (dur()) deck.progress = pos() / dur();
+    }
     let raw = 0;
     if (A && playing) {
       A.analyser.getByteFrequencyData(A.data);
@@ -858,13 +1035,14 @@
     if (now - lastUi > 200) {
       lastUi = now;
       if (!seeking && cur >= 0) {
-        const f = el.duration ? el.currentTime / el.duration : 0;
+        const d = dur(), p = pos(), f = d ? p / d : 0;
         seek.value = Math.round(f * 1000);
         seek.style.setProperty('--p', `${f * 100}%`);
-        tCur.textContent = fmt(el.currentTime);
+        tCur.textContent = fmt(p);
       }
-      if (navigator.mediaSession && navigator.mediaSession.setPositionState && el.duration && isFinite(el.duration)) {
-        try { navigator.mediaSession.setPositionState({ duration: el.duration, position: Math.min(el.currentTime, el.duration), playbackRate: 1 }); } catch (e) { /* noop */ }
+      const d2 = dur();
+      if (navigator.mediaSession && navigator.mediaSession.setPositionState && d2 && isFinite(d2)) {
+        try { navigator.mediaSession.setPositionState({ duration: d2, position: Math.min(pos(), d2), playbackRate: 1 }); } catch (e) { /* noop */ }
       }
     }
   }
@@ -874,5 +1052,5 @@
   rebuildOrder();
   renderCard(); renderList(); refreshSeg();
   showCard(true);
-  window.__player = { addFiles, get tracks() { return tracks; }, get cur() { return cur; }, play, pause, next, prev, seekTo, el };
+  window.__player = { addFiles, get tracks() { return tracks; }, get cur() { return cur; }, play, pause, next, prev, seekTo, el, pos, dur, get bufActive() { return bufActive; }, get loop() { return loopMode(); }, get seq() { return seq; }, get bufLoop() { return !!(bufNode && bufNode.loop); } };
 })();

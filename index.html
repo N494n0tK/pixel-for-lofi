@@ -126,6 +126,22 @@
   .note { font-size: 11px; color: var(--muted); }
   @media (hover: none) { .pc-only { display: none; } }
 
+  /* ---- 画面上部の曲名（パネルが隠れているあいだだけ、文字だけ出す） ---- */
+  .ticker {
+    position: absolute; left: 50%; top: calc(12px + env(safe-area-inset-top));
+    transform: translate(-50%, -6px); box-sizing: border-box; max-width: calc(100% - 56px);
+    padding: 4px 6px; border: 0; background: transparent; overflow: hidden; white-space: nowrap;
+    font-size: 12px; letter-spacing: .08em; color: var(--ink);
+    text-shadow: 0 1px 0 rgba(0, 0, 0, .9), 0 0 10px rgba(0, 0, 0, .75);
+    opacity: 0; pointer-events: none; transition: opacity .5s ease, transform .5s ease;
+  }
+  .ticker.show { opacity: .92; transform: translate(-50%, 0); pointer-events: auto; }
+  .ticker.show.paused { opacity: .5; }
+  .ticker .tk { display: inline-block; }
+  .ticker.scroll { width: calc(100% - 56px); -webkit-mask-image: linear-gradient(90deg, transparent, #000 14px, #000 calc(100% - 14px), transparent); mask-image: linear-gradient(90deg, transparent, #000 14px, #000 calc(100% - 14px), transparent); }
+  .ticker.scroll .tk { animation: tick var(--tdur, 12s) linear infinite; }
+  @keyframes tick { from { transform: translateX(0); } to { transform: translateX(-50%); } }
+
   /* ---- sheets（レコード棚・設定） ---- */
   #scrim { position: absolute; inset: 0; background: rgba(4, 3, 10, .5); opacity: 0; pointer-events: none; transition: opacity .3s ease; }
   #scrim.on { opacity: 1; pointer-events: auto; }
@@ -198,7 +214,7 @@
     .play svg { width: 18px; height: 18px; }
   }
   @media (prefers-reduced-motion: reduce) {
-    .title.marquee span, .play.idle, .trk.spin .no { animation: none; }
+    .title.marquee span, .play.idle, .trk.spin .no, .ticker.scroll .tk { animation: none; }
     #card, .sheet, #scrim { transition: none; }
   }
 </style>
@@ -240,6 +256,8 @@
         <span class="note pc-only">ファイルをドラッグしてもOK</span>
       </div>
     </section>
+
+    <button id="ticker" class="ticker" type="button" aria-label="操作パネルを出す"><span class="tk" id="tkText"></span></button>
 
     <div id="scrim"></div>
 
