@@ -1,5 +1,5 @@
 // オフライン用のシンプルなキャッシュ
-const CACHE = 'snowwin-v6';
+const CACHE = 'snowwin-v7';
 const FILES = ['./', './index.html', './app.js', './player.js', './manifest.webmanifest',
   './icons/icon-192.png', './icons/icon-512.png', './icons/apple-touch-icon.png'];
 
