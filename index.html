@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
 <title>雪の夜の窓</title>
-<meta name="description" content="窓から雪の降る夜の街をながめるピクセルアートアニメーション">
+<meta name="description" content="雪の降る夜の部屋で、レコードプレーヤーから好きな音楽を流せるピクセルアートの音楽プレーヤー">
 <meta name="theme-color" content="#070816">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
@@ -13,100 +13,275 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <link rel="icon" type="image/png" href="icons/icon-192.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DotGothic16&display=swap">
 <style>
+  /* 夜の部屋の暗がり + ろうそくの金色。文字はドット絵になじむドットフォント */
   :root {
+    color-scheme: dark;
     --bg: #05060c;
     --frame: #12131f;
-    --panel: rgba(12, 12, 28, 0.86);
-    --text: #ece8f6;
-    --muted: #9b97b9;
+    --ink: #f3e9d6;
+    --muted: #a29cb6;
     --accent: #ffcf7a;
-    --line: rgba(255, 255, 255, 0.12);
+    --accent-ink: #2b1d0c;
+    --panel: rgba(15, 11, 25, 0.8);
+    --sheet: rgba(17, 13, 28, 0.95);
+    --well: rgba(255, 255, 255, 0.06);
+    --line: rgba(255, 224, 176, 0.14);
+    --pixel: "DotGothic16", "Hiragino Sans", "Noto Sans JP", system-ui, sans-serif;
   }
-  @media (prefers-color-scheme: dark) {
-    :root:not([data-theme="light"]) { --bg: #05060c; }
-  }
+  @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --bg: #05060c; } }
   :root[data-theme="dark"] { --bg: #05060c; }
 
   html, body {
     margin: 0; height: 100%; overflow: hidden;
-    background: var(--bg); color: var(--text);
-    font-family: system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif;
+    background: var(--bg); color: var(--ink);
+    font-family: var(--pixel);
     -webkit-user-select: none; user-select: none;
     -webkit-tap-highlight-color: transparent;
     -webkit-touch-callout: none;
     touch-action: manipulation;
   }
+  button { font: inherit; color: inherit; cursor: pointer; }
+  button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   #stage { position: fixed; top: 0; left: 0; width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; }
   #screen { position: relative; overflow: hidden; background: #070816; }
   #screen.phone {
     border-radius: 36px;
     box-shadow: 0 0 0 9px var(--frame), 0 0 0 10px #2a2d42, 0 30px 90px rgba(0, 0, 0, 0.7);
   }
-  #cv {
-    position: absolute; display: block;
-    image-rendering: pixelated; image-rendering: crisp-edges;
-  }
+  #cv { position: absolute; display: block; image-rendering: pixelated; image-rendering: crisp-edges; }
+  svg { display: block; }
 
-  /* ---- UI ---- */
-  #hint {
-    position: absolute; left: 50%; bottom: calc(22px + env(safe-area-inset-bottom));
-    transform: translateX(-50%);
-    font-size: 12px; letter-spacing: .12em; color: var(--muted);
-    background: rgba(0, 0, 0, .35); padding: 6px 12px; border-radius: 99px;
-    pointer-events: none; transition: opacity 1.2s ease; white-space: nowrap;
-  }
-  #hint.gone { opacity: 0; }
-
-  #ui {
-    position: absolute; left: 12px; right: 12px;
-    bottom: calc(12px + env(safe-area-inset-bottom));
-    max-width: 380px; margin: 0 auto;
+  /* ---- now playing card（上に置いて、レコードプレーヤーを隠さない） ---- */
+  #card {
+    position: absolute; left: 10px; right: 10px;
+    top: calc(10px + env(safe-area-inset-top));
+    max-width: 400px; margin: 0 auto; box-sizing: border-box;
+    padding: 12px 12px 8px;
     background: var(--panel); border: 1px solid var(--line); border-radius: 18px;
-    padding: 14px 14px 12px;
-    -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
-    transition: opacity .25s ease, transform .25s ease;
+    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.4);
+    -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
+    transition: opacity .35s ease, transform .35s ease;
   }
-  #ui.hidden { opacity: 0; transform: translateY(12px); pointer-events: none; }
-  #ui h1 { font-size: 14px; margin: 0 0 10px; letter-spacing: .14em; font-weight: 600; }
-  #ui h1 small { color: var(--muted); font-weight: 400; letter-spacing: .04em; margin-left: 6px; }
-  .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 8px 0; }
-  .row > span { font-size: 13px; color: var(--muted); min-width: 4.5em; }
-  .seg { display: flex; flex: 1; background: rgba(255, 255, 255, .06); border-radius: 10px; padding: 3px; gap: 3px; }
-  .seg button, .btn {
-    flex: 1; appearance: none; border: 0; border-radius: 8px; padding: 8px 4px;
-    background: transparent; color: var(--text); font: inherit; font-size: 13px; cursor: pointer;
+  #card.hidden { opacity: 0; transform: translateY(-16px); pointer-events: none; }
+  .np { display: flex; align-items: center; gap: 12px; }
+  .art {
+    flex: none; width: 54px; height: 54px; padding: 0; border: 0; border-radius: 3px; overflow: hidden;
+    background: #1d1828; box-shadow: 0 0 0 1px rgba(255, 255, 255, .08), 0 4px 10px rgba(0, 0, 0, .45);
   }
-  .seg button[aria-pressed="true"] { background: var(--accent); color: #241a0e; font-weight: 600; }
-  .actions { display: flex; gap: 8px; margin-top: 10px; }
-  .btn { background: rgba(255, 255, 255, .08); padding: 9px 4px; }
-  .btn:active, .seg button:active { transform: scale(.97); }
+  .art canvas { width: 100%; height: 100%; image-rendering: pixelated; }
+  .meta { flex: 1; min-width: 0; display: grid; gap: 3px; }
+  .eyebrow { font-size: 10px; letter-spacing: .16em; color: var(--accent); font-variant-numeric: tabular-nums; }
+  .title { font-size: 15px; line-height: 1.3; white-space: nowrap; overflow: hidden; }
+  .title span { display: inline-block; }
+  .title.marquee span { animation: marquee var(--dur, 8s) ease-in-out infinite alternate; }
+  @keyframes marquee { 0%, 15% { transform: translateX(0); } 85%, 100% { transform: translateX(var(--dist)); } }
+  .artist { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tools { display: flex; flex-direction: column; gap: 2px; }
+
+  .bar { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 10px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .bar span { min-width: 2.8em; }
+  .bar span:last-child { text-align: right; }
+  input[type=range] { -webkit-appearance: none; appearance: none; flex: 1; min-width: 0; height: 20px; margin: 0; background: transparent; --p: 0%; }
+  input[type=range]::-webkit-slider-runnable-track { height: 2px; background: linear-gradient(to right, var(--accent) var(--p), rgba(255, 255, 255, .16) var(--p)); }
+  input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 8px; height: 8px; margin-top: -3px; border-radius: 0; background: var(--ink); box-shadow: 0 0 0 2px rgba(0, 0, 0, .35); }
+  input[type=range]::-moz-range-track { height: 2px; background: rgba(255, 255, 255, .16); }
+  input[type=range]::-moz-range-progress { height: 2px; background: var(--accent); }
+  input[type=range]::-moz-range-thumb { width: 8px; height: 8px; border: 0; border-radius: 0; background: var(--ink); }
+
+  .ctrl { display: flex; align-items: center; justify-content: space-between; padding: 2px 4px 0; }
+  .icon { width: 40px; height: 40px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 12px; background: transparent; }
+  .icon svg { width: 18px; height: 18px; }
+  .icon.sm svg { width: 15px; height: 15px; }
+  .icon.sm[aria-pressed="false"] { color: var(--muted); opacity: .55; }
+  .icon.sm[aria-pressed="true"] { color: var(--accent); }
+  .icon:active { background: var(--well); }
+  #repeatBtn { position: relative; }
+  #repeatBtn[data-mode="one"]::after {
+    content: "1"; position: absolute; right: 6px; top: 6px; font-size: 9px; line-height: 1;
+    color: var(--accent-ink); background: var(--accent); padding: 1px 2px; border-radius: 2px;
+  }
+  .play {
+    width: 56px; height: 56px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 16px;
+    background: var(--accent); color: var(--accent-ink);
+    box-shadow: 0 6px 20px rgba(255, 176, 90, .28), inset 0 -3px 0 rgba(0, 0, 0, .16);
+  }
+  .play svg { width: 22px; height: 22px; }
+  .play:active { transform: translateY(1px); box-shadow: 0 3px 10px rgba(255, 176, 90, .25), inset 0 -1px 0 rgba(0, 0, 0, .16); }
+  .play.idle { animation: glow 2.4s ease-in-out infinite; }
+  @keyframes glow { 50% { box-shadow: 0 6px 28px rgba(255, 176, 90, .55), inset 0 -3px 0 rgba(0, 0, 0, .16); } }
+
+  .empty-actions { display: none; align-items: center; gap: 12px; margin-top: 12px; flex-wrap: wrap; }
+  #card.empty .empty-actions { display: flex; }
+  #card.empty .transport { display: none; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 8px; padding: 10px 16px; border: 0; border-radius: 999px;
+    background: var(--accent); color: var(--accent-ink); font-size: 14px;
+    box-shadow: 0 6px 20px rgba(255, 176, 90, .25);
+  }
+  .pill svg { width: 12px; height: 12px; }
+  .note { font-size: 11px; color: var(--muted); }
+  @media (hover: none) { .pc-only { display: none; } }
+
+  /* ---- sheets（レコード棚・設定） ---- */
+  #scrim { position: absolute; inset: 0; background: rgba(4, 3, 10, .5); opacity: 0; pointer-events: none; transition: opacity .3s ease; }
+  #scrim.on { opacity: 1; pointer-events: auto; }
+  .sheet {
+    position: absolute; left: 0; right: 0; bottom: 0; max-height: 74%;
+    display: flex; flex-direction: column; box-sizing: border-box;
+    padding: 10px 16px calc(14px + env(safe-area-inset-bottom));
+    background: var(--sheet); border-top: 1px solid var(--line); border-radius: 22px 22px 0 0;
+    box-shadow: 0 -18px 50px rgba(0, 0, 0, .45);
+    transform: translateY(105%); transition: transform .38s cubic-bezier(.2, .8, .2, 1);
+  }
+  .sheet.open { transform: none; }
+  .sheet::before { content: ""; align-self: center; width: 36px; height: 4px; border-radius: 2px; background: rgba(255, 255, 255, .18); margin-bottom: 10px; }
+  .sheet header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; }
+  .sheet h2 { margin: 0; font-size: 16px; font-weight: 400; letter-spacing: .12em; }
+  .sheet header p { margin: 2px 0 0; font-size: 11px; color: var(--muted); }
+  .sheet footer { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding-top: 12px; flex-wrap: wrap; }
+  .ghost { border: 1px solid var(--line); background: transparent; border-radius: 999px; padding: 9px 14px; font-size: 12px; color: var(--muted); }
+
+  #list { list-style: none; margin: 0; padding: 0; overflow-y: auto; -webkit-overflow-scrolling: touch; min-height: 60px; }
+  #list li { display: flex; align-items: center; gap: 4px; border-bottom: 1px solid rgba(255, 255, 255, .05); }
+  #list li.none { justify-content: center; padding: 22px 0; font-size: 12px; color: var(--muted); border: 0; }
+  .row { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; padding: 9px 2px; border: 0; background: transparent; text-align: left; }
+  .row .no { width: 1.8em; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .row .mini { flex: none; width: 34px; height: 34px; image-rendering: pixelated; border-radius: 2px; box-shadow: 0 0 0 1px rgba(255, 255, 255, .07); }
+  .row .tx { flex: 1; min-width: 0; display: grid; gap: 2px; }
+  .row b { font-weight: 400; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row small { font-size: 10px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row .du { font-size: 10px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .trk.on b, .trk.on .no { color: var(--accent); }
+  .trk.on .mini { box-shadow: 0 0 0 2px var(--accent); }
+  .trk.spin .no { animation: blink 1.8s steps(2) infinite; }
+  @keyframes blink { 50% { opacity: .35; } }
+  .rm { width: 34px; height: 34px; display: grid; place-items: center; padding: 0; border: 0; background: transparent; color: var(--muted); opacity: .6; }
+  .rm svg { width: 11px; height: 11px; }
+
+  .srow { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 0; }
+  .srow .lbl { display: grid; gap: 2px; font-size: 13px; }
+  .srow .lbl small { font-size: 10px; color: var(--muted); }
+  .seg { display: flex; flex: none; width: 58%; background: var(--well); border-radius: 10px; padding: 3px; gap: 3px; }
+  .seg button { flex: 1; border: 0; border-radius: 8px; padding: 8px 2px; background: transparent; font-size: 12px; }
+  .seg button[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); }
+  .privacy { margin: 10px 0 0; font-size: 10px; line-height: 1.7; color: var(--muted); }
+
+  /* ---- drop / toast ---- */
+  #drop {
+    position: absolute; inset: 12px; display: grid; place-items: center; text-align: center;
+    border: 2px dashed var(--accent); border-radius: 26px; background: rgba(10, 8, 20, .72);
+    font-size: 15px; line-height: 1.8; opacity: 0; pointer-events: none; transition: opacity .2s ease;
+  }
+  #drop.on { opacity: 1; }
+  #drop small { color: var(--muted); font-size: 11px; }
+  #toast {
+    position: absolute; left: 50%; bottom: calc(18px + env(safe-area-inset-bottom)); transform: translate(-50%, 10px);
+    max-width: calc(100% - 40px); box-sizing: border-box; padding: 8px 14px; border-radius: 999px;
+    background: rgba(15, 11, 25, .9); border: 1px solid var(--line); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    opacity: 0; pointer-events: none; transition: opacity .25s ease, transform .25s ease;
+  }
+  #toast.on { opacity: 1; transform: translate(-50%, 0); }
+  /* 背の低い画面（iPhone SE など）ではパネルをコンパクトに */
+  @media (max-height: 700px) {
+    #card { padding: 9px 10px 6px; border-radius: 16px; }
+    .art { width: 44px; height: 44px; }
+    .np { gap: 10px; }
+    .title { font-size: 14px; }
+    .tools { flex-direction: row; }
+    .icon { width: 36px; height: 36px; }
+    .bar { margin-top: 6px; }
+    .play { width: 46px; height: 46px; border-radius: 14px; }
+    .play svg { width: 18px; height: 18px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .title.marquee span, .play.idle, .trk.spin .no { animation: none; }
+    #card, .sheet, #scrim { transition: none; }
+  }
 </style>
 </head>
 <body>
 <div id="stage">
   <div id="screen">
-    <canvas id="cv" aria-label="雪の降る夜の街を窓から見たピクセルアート"></canvas>
-    <div id="hint">タップで設定</div>
-    <div id="ui" class="hidden" role="dialog" aria-label="設定">
-      <h1>雪の夜の窓<small>snowy night window</small></h1>
-      <div class="row"><span>雪</span>
-        <div class="seg" data-key="snow">
-          <button data-v="0">しんしん</button><button data-v="1">ふつう</button><button data-v="2">ふぶき</button>
+    <canvas id="cv" aria-label="雪の降る夜の部屋。窓辺の猫と、手前のレコードプレーヤー"></canvas>
+
+    <section id="card" aria-label="再生中のレコード">
+      <div class="np">
+        <button id="artBtn" class="art" type="button" aria-label="レコード棚をひらく"><canvas id="art" width="32" height="32"></canvas></button>
+        <div class="meta">
+          <div id="eyebrow" class="eyebrow">NO RECORD</div>
+          <div id="title" class="title"><span></span></div>
+          <div id="artist" class="artist"></div>
+        </div>
+        <div class="tools">
+          <button id="crateBtn" class="icon" type="button" data-icon="list" aria-label="レコード棚"></button>
+          <button id="setBtn" class="icon" type="button" data-icon="sliders" aria-label="設定"></button>
         </div>
       </div>
-      <div class="row"><span>環境音</span>
-        <div class="seg" data-key="sound">
-          <button data-v="0">OFF</button><button data-v="1">ON</button>
+      <div class="transport">
+        <div class="bar">
+          <span id="tCur">0:00</span>
+          <input id="seek" type="range" min="0" max="1000" value="0" aria-label="再生位置">
+          <span id="tDur">0:00</span>
+        </div>
+        <div class="ctrl">
+          <button id="shuffleBtn" class="icon sm" type="button" data-icon="shuffle" aria-label="シャッフル" aria-pressed="false"></button>
+          <button id="prevBtn" class="icon" type="button" data-icon="prev" aria-label="前の曲"></button>
+          <button id="playBtn" class="play" type="button" data-icon="play" aria-label="再生"></button>
+          <button id="nextBtn" class="icon" type="button" data-icon="next" aria-label="次の曲"></button>
+          <button id="repeatBtn" class="icon sm" type="button" data-icon="repeat" aria-label="リピート" aria-pressed="true" data-mode="all"></button>
         </div>
       </div>
-      <div class="actions">
-        <button class="btn" id="fs">全画面</button>
-        <button class="btn" id="close">とじる</button>
+      <div class="empty-actions">
+        <button id="addBtn" class="pill" type="button"><span data-icon="plus"></span>レコードをのせる</button>
+        <span class="note pc-only">ファイルをドラッグしてもOK</span>
       </div>
-    </div>
+    </section>
+
+    <div id="scrim"></div>
+
+    <section id="crate" class="sheet" aria-label="レコード棚" aria-hidden="true">
+      <header>
+        <div><h2>レコード棚</h2><p id="crateCount">0 枚</p></div>
+        <button class="icon" type="button" data-icon="close" data-close aria-label="とじる"></button>
+      </header>
+      <ol id="list"></ol>
+      <footer>
+        <button id="addMore" class="pill" type="button"><span data-icon="plus"></span>追加する</button>
+        <button id="clearAll" class="ghost" type="button">ぜんぶ片づける</button>
+      </footer>
+      <p class="privacy">ファイルはこの端末の中だけで再生され、どこにも送信されません。アプリを閉じると棚は空になります。</p>
+    </section>
+
+    <section id="settings" class="sheet" aria-label="設定" aria-hidden="true">
+      <header>
+        <div><h2>設定</h2></div>
+        <button class="icon" type="button" data-icon="close" data-close aria-label="とじる"></button>
+      </header>
+      <div class="srow"><span class="lbl">雪</span>
+        <div class="seg" data-key="snow"><button type="button" data-v="0">しんしん</button><button type="button" data-v="1">ふつう</button><button type="button" data-v="2">ふぶき</button></div>
+      </div>
+      <div class="srow"><span class="lbl">レコード感<small>針の音・回転のゆらぎ・あたたかい音</small></span>
+        <div class="seg" data-key="vinyl"><button type="button" data-v="0">OFF</button><button type="button" data-v="1">ON</button></div>
+      </div>
+      <div class="srow"><span class="lbl">環境音<small>窓の外の風の音</small></span>
+        <div class="seg" data-key="ambient"><button type="button" data-v="0">OFF</button><button type="button" data-v="1">ON</button></div>
+      </div>
+      <footer>
+        <button id="fs" class="ghost" type="button">全画面</button>
+        <span class="note pc-only">スペース：再生/停止　← →：5秒送り　N / P：曲送り</span>
+      </footer>
+    </section>
+
+    <div id="drop">ここに落とすと、レコード棚に入ります<br><small>mp3・m4a・wav・flac など</small></div>
+    <div id="toast" role="status" aria-live="polite"></div>
+    <input id="file" type="file" accept="audio/*,.mp3,.m4a,.aac,.wav,.flac,.ogg,.opus" multiple hidden>
   </div>
 </div>
 <script src="app.js"></script>
+<script src="player.js"></script>
 </body>
 </html>

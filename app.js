@@ -1,4 +1,4 @@
-/* 雪の夜の窓 — snowy night window pixel art
+/* 雪の夜の窓 — snowy night window pixel art（部屋の絵とアニメーション）
  * すべての絵はコードで生成しています（画像素材なし）。
  * 低解像度のキャンバス（横 約160px）に描き、整数倍で拡大表示します。
  */
@@ -178,10 +178,17 @@
   };
 
   // ------------------------------------------------------------ settings
-  const settings = { snow: 1, sound: 0 };
-  try { Object.assign(settings, JSON.parse(localStorage.getItem('snowwin') || '{}')); } catch (e) { /* noop */ }
-  settings.sound = 0; // 音はユーザー操作で開始する必要があるので毎回 OFF から
+  const settings = { snow: 1 };
+  try {
+    const v = JSON.parse(localStorage.getItem('snowwin') || '{}').snow;
+    if (v === 0 || v === 1 || v === 2) settings.snow = v;
+  } catch (e) { /* noop */ }
   const save = () => { try { localStorage.setItem('snowwin', JSON.stringify({ snow: settings.snow })); } catch (e) { /* noop */ } };
+
+  // レコードプレーヤーの状態（player.js が書き込み、毎フレームここで絵に反映する）
+  //   playing: 回転中か  arm: 'rest' | 'play'  lift: 針を上げているか  progress: 曲の進み 0..1
+  //   level: 音の大きさ 0..1  color: レーベルの色  sleeve: ジャケット画像（16x16 の canvas）
+  const deck = { playing: false, arm: 'rest', lift: true, progress: 0, level: 0, color: null, sleeve: null, sleeveId: 0 };
 
   // ------------------------------------------------------------ scene build
   let W = 0, H = 0, S = null;
@@ -835,15 +842,29 @@
         }
       }
       s.record = { label, c: vinylC, r: rr };
-      // tone arm
-      const p0 = PR(px1 - 3, pyT - 1, 0.805), p1 = PR(rcx + 7, pyT - 1, 0.735);
-      const n = Math.ceil(Math.hypot(p1[0] - p0[0], p1[1] - p0[1]));
-      for (let i = 0; i <= n; i++) {
-        const z = lerp(0.805, 0.735, i / n);
-        put(lerp(p0[0], p1[0], i / n), lerp(p0[1], p1[1], i / n), '#a8a8b2', z, nrm([0, -1, -0.4]), MT.BRASS);
+      // tone arm（アームは再生に合わせて動くので毎フレーム描く。ここでは軸受けとアームレストだけ）
+      {
+        const P = [px1 - 3 - VPx, FW * 0.805], Cc = [rcx - VPx, FW * rcz];
+        const E0 = [rcx + 7 - VPx, FW * 0.735];
+        const l = Math.hypot(E0[0] - P[0], E0[1] - P[1]);
+        const th0 = Math.atan2(E0[1] - P[1], E0[0] - P[0]);
+        const thRest = Math.atan2(-1, 0.18);
+        s.arm = { P, C: Cc, l, th0, thRest, y: pyT - 1.5 - VPy, plat: pyT - VPy, rr };
+        const p0 = PR(px1 - 3, pyT - 1, 0.805);
+        for (let k = 0; k < 4; k++) put(Math.round(p0[0]) - 1 + (k & 1), Math.round(p0[1]) - 1 + (k >> 1), '#6a6a78', 0.805, nrm([(k & 1) - 0.5, -1, -0.5]), MT.METAL);
+        // アームレスト（休ませるときに乗せる小さな柱）
+        const re = [P[0] + l * Math.cos(thRest), P[1] + l * Math.sin(thRest)];
+        const rz = re[1] / FW, rp = PR(re[0] + VPx, pyT - 1, rz), rb = PR(re[0] + VPx, pyT, rz);
+        put(Math.round(rp[0]), Math.round(rp[1]), '#4a4a56', rz, [0, -1, 0], MT.METAL);
+        put(Math.round(rb[0]), Math.round(rb[1]), '#2a2a32', rz, [0, 0, -1], MT.METAL);
       }
-      for (let k = 0; k < 4; k++) put(Math.round(p0[0]) - 1 + (k & 1), Math.round(p0[1]) - 1 + (k >> 1), '#6a6a78', 0.805, nrm([(k & 1) - 0.5, -1, -0.5]), MT.METAL);
-      put(Math.round(p1[0]), Math.round(p1[1]), '#d8d8e0', 0.735, [0, -1, 0], MT.METAL);
+      // タップで再生/一時停止できる範囲
+      s.deckBox = {
+        x0: 0, x1: PR(px1 + 3, pyT, pz0)[0],
+        y0: PR(px0, pyT - 8, pz1)[1], y1: PR(px0, tyT + 4, pz0)[1],
+      };
+      // 今かけているレコードのジャケットを、ラジエーターに立てかけて置く場所
+      s.sleevePos = { x0: VPx + 6, x1: VPx + 21, yb: floorY, h: 15, zb: 0.935, zt: 0.957 };
     }
 
     // ---------- lighting（光と影と反射の計算）
@@ -1176,6 +1197,20 @@
   let flakes = [], stickers = [], steam = [], smoke = [], cars = [], walkers = [];
   let acc = null, wind = 0, gust = 0, t = 0;
   let nextCar = 3, nextWalker = 6, steamAcc = 0, twitchUntil = 0, nextTwitch = 5;
+  // turntable: 回転角と角速度（慣性で回り始め・止まる）、トーンアームの角度と持ち上げ量
+  let recRot = 0, recOmega = 0, armAng = null, armLift = 1;
+  const sleeveCache = { id: -1, canvas: null };
+
+  // 針先が盤の中心から半径 r の位置に来るときのアームの角度
+  function armAngleFor(r) {
+    const A = S.arm, dx = A.C[0] - A.P[0], dz = A.C[1] - A.P[1], d = Math.hypot(dx, dz);
+    const a = (A.l * A.l - r * r + d * d) / (2 * d), h = Math.sqrt(Math.max(0, A.l * A.l - a * a));
+    const mx = A.P[0] + (a * dx) / d, mz = A.P[1] + (a * dz) / d;
+    const t1 = Math.atan2(mz - (h * dx) / d - A.P[1], mx + (h * dz) / d - A.P[0]);
+    const t2 = Math.atan2(mz + (h * dx) / d - A.P[1], mx - (h * dz) / d - A.P[0]);
+    const near = (th) => Math.abs(Math.atan2(Math.sin(th - A.th0), Math.cos(th - A.th0)));
+    return near(t1) < near(t2) ? t1 : t2;
+  }
 
   function layerBottom(l) { return l === 0 ? S.baseY : l === 1 ? S.g.y1 - 5 : S.g.y1; }
 
@@ -1324,6 +1359,21 @@
     }
     // cat
     if (t > nextTwitch) { twitchUntil = t + 0.22; nextTwitch = t + rand(4, 12); if (Math.random() < 0.35) nextTwitch = t + 0.45; }
+
+    // turntable（33 1/3 回転 = 3.49 rad/s。回り始めは速く、止まるときはゆっくり）
+    const tw = deck.playing ? 3.49 : 0;
+    recOmega += (tw - recOmega) * (1 - Math.exp(-dt * (deck.playing ? 2.4 : 0.9)));
+    if (!deck.playing && recOmega < 0.03) recOmega = 0;
+    recRot = (recRot + recOmega * dt) % 6.2832;
+    if (S.arm) {
+      const target = deck.arm === 'play' ? armAngleFor(lerp(0.93, 0.42, clamp(deck.progress, 0, 1)) * S.arm.rr) : S.arm.thRest;
+      if (armAng === null) armAng = target;
+      const diff = target - armAng;
+      const moving = Math.abs(diff) > 0.04;
+      armAng += clamp(diff, -1.5 * dt, 1.5 * dt);
+      const liftT = deck.arm === 'rest' || deck.lift || moving ? 1 : 0;
+      armLift += clamp(liftT - armLift, -2.2 * dt, 4 * dt);
+    }
   }
 
   // ------------------------------------------------------------ render
@@ -1365,6 +1415,13 @@
     fill(x, fy - 11, 2, 1, '#e8edff');
     fill(x - 1, fy - 10, 1, 1, '#c9d0ee');
   }
+
+  // 電飾の明るさ（再生中は音の大きさに合わせてゆれる）
+  const bulbK = (b) => {
+    const k = 0.5 + 0.5 * Math.sin(t * b.sp + b.ph);
+    if (!deck.playing || deck.level <= 0) return k;
+    return Math.min(1, k * 0.45 + deck.level * (0.6 + 0.4 * Math.sin(b.ph * 5 + t * 0.8)));
+  };
 
   function render() {
     const g = S.g, L = S.L;
@@ -1478,7 +1535,7 @@
       fill(r.x, r.y, 1, 1, '#ffc070');
       fill(r.x, r.y - 1, 1, 1, '#ff9040');
       for (const b of S.bulbs) {
-        const k = 0.5 + 0.5 * Math.sin(t * b.sp + b.ph);
+        const k = bulbK(b);
         ctx.globalAlpha = 0.12 + k * 0.3;
         fill(b.rx, b.ry, 1, 1, b.c);
       }
@@ -1494,7 +1551,7 @@
     ctx.drawImage(S.glowCandle, S.candle.x - S.glowCandleR, S.candle.y - S.glowCandleR);
     // fairy lights
     for (const b of S.bulbs) {
-      const k = 0.5 + 0.5 * Math.sin(t * b.sp + b.ph);
+      const k = bulbK(b);
       if (k > 0.55) {
         ctx.globalAlpha = (k - 0.55) * 0.55;
         fill(b.x - 1, b.y, 3, 1, b.c); fill(b.x, b.y - 1, 1, 3, b.c);
@@ -1502,7 +1559,7 @@
     }
     ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
     for (const b of S.bulbs) {
-      const k = 0.5 + 0.5 * Math.sin(t * b.sp + b.ph);
+      const k = bulbK(b);
       ctx.globalAlpha = 0.45 + k * 0.55;
       fill(b.x, b.y, 1, 1, b.c);
     }
@@ -1541,9 +1598,21 @@
       }
     }
 
-    // record: label spinning (33rpm) + 回転するホコリが光の帯でキラッと光る
+    drawSleeve();
+
+    // record: レーベル（今の曲のジャケットの色）+ 回転するホコリが光の帯でキラッと光る
     if (S.record) {
-      const rot = (t * 3.46) % 6.2832;
+      const rot = recRot;
+      if (deck.color) {
+        ctx.fillStyle = deck.color;
+        for (const p of S.record.label) ctx.fillRect(p.x, p.y, 1, 1);
+        ctx.globalAlpha = 0.35; ctx.fillStyle = '#000000';
+        for (const p of S.record.label) {
+          const d = (((p.a - rot) % 6.2832) + 6.2832) % 6.2832;
+          if (d > 3.4 && d < 5.6) ctx.fillRect(p.x, p.y, 1, 1);
+        }
+        ctx.globalAlpha = 1;
+      }
       ctx.fillStyle = '#f0dcb0';
       for (const p of S.record.label) {
         const d = (((p.a - rot) % 6.2832) + 6.2832) % 6.2832;
@@ -1557,7 +1626,73 @@
         if (sh > 0.35) { ctx.globalAlpha = Math.min(1, (sh - 0.35) * 2.5); fill(sx, sy, 1, 1, '#ffffff'); }
       }
       ctx.globalAlpha = 1;
+      drawArm();
     }
+  }
+
+  // トーンアーム（軸を中心に回り、針を上げ下げする）
+  function drawArm() {
+    const A = S.arm;
+    if (!A || armAng === null) return;
+    const [vx, vy, fw] = S.VP;
+    const pr = (X, Y, Z) => [vx + (X * fw) / Z, vy + (Y * fw) / Z];
+    const cs = Math.cos(armAng), sn = Math.sin(armAng);
+    const lift = armLift * 1.8;
+    const line = (a, b, col, alpha = 1) => {
+      const n = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) * 1.5));
+      ctx.globalAlpha = alpha; ctx.fillStyle = col;
+      for (let i = 0; i <= n; i++) ctx.fillRect(Math.floor(lerp(a[0], b[0], i / n)), Math.floor(lerp(a[1], b[1], i / n)), 1, 1);
+      ctx.globalAlpha = 1;
+    };
+    const E = [A.P[0] + A.l * cs, A.P[1] + A.l * sn];
+    // 盤面に落ちるアームの影（針を上げると離れて見える）
+    line(pr(A.P[0], A.plat, A.P[1] - 1), pr(E[0], A.plat, E[1] - 1.5 - lift), '#000000', 0.35);
+    const p0 = pr(A.P[0], A.y, A.P[1]);
+    const p1 = pr(E[0], A.y - lift, E[1]);
+    line(p0, p1, '#9a9aa6');
+    line([p0[0], p0[1] - 0.6], [p1[0], p1[1] - 0.6], '#d4d4de', 0.7);
+    // カウンターウェイト
+    const cw = pr(A.P[0] - 3.5 * cs, A.y - 0.5, A.P[1] - 3.5 * sn);
+    fill(Math.floor(cw[0]) - 1, Math.floor(cw[1]) - 1, 2, 2, '#2c2c36');
+    fill(Math.floor(cw[0]) - 1, Math.floor(cw[1]) - 1, 2, 1, '#5a5a66');
+    // ヘッドシェルと針先
+    const hx = Math.floor(p1[0]), hy = Math.floor(p1[1]);
+    fill(hx - 1, hy, 2, 1, '#e4e4ee');
+    fill(hx, hy + 1, 1, 1, '#3a3a44');
+  }
+
+  // ジャケット（16x16 のドット絵を、ラジエーターに立てかけた板として遠近法で描く）
+  function drawSleeve() {
+    if (!deck.sleeve || !S.sleevePos) return;
+    if (sleeveCache.id !== deck.sleeveId || !sleeveCache.canvas || sleeveCache.canvas.width !== W || sleeveCache.canvas.height !== H) {
+      const c = document.createElement('canvas'); c.width = W; c.height = H;
+      const o = c.getContext('2d');
+      const src = deck.sleeve.getContext('2d').getImageData(0, 0, 16, 16).data;
+      const sp = S.sleevePos, [vx, vy, fw] = S.VP;
+      const pr = (x, y, z) => [vx + (x - vx) / z, vy + (y - vy) / z];
+      // 床の影
+      const b0 = pr(sp.x0 - 1, sp.yb, sp.zb), b1 = pr(sp.x1 + 1, sp.yb, sp.zb);
+      o.fillStyle = 'rgba(0,0,0,0.55)';
+      o.fillRect(Math.floor(b0[0]), Math.floor(b0[1]), Math.ceil(b1[0] - b0[0]), 1);
+      o.fillStyle = 'rgba(0,0,0,0.25)';
+      o.fillRect(Math.floor(b0[0]) + 1, Math.floor(b0[1]) + 1, Math.ceil(b1[0] - b0[0]) - 2, 1);
+      const N = 64;
+      for (let j = 0; j < N; j++) {
+        const v = (j + 0.5) / N, z = lerp(sp.zb, sp.zt, v), y = sp.yb - v * sp.h;
+        for (let i = 0; i < N; i++) {
+          const u = (i + 0.5) / N;
+          const [sx, sy] = pr(lerp(sp.x0, sp.x1, u), y, z);
+          const tx = Math.min(15, Math.floor(u * 16)), ty = Math.min(15, Math.floor((1 - v) * 16));
+          const k = (ty * 16 + tx) * 4;
+          const edge = tx === 0 || tx === 15 || ty === 0;
+          const lightK = 0.5 + 0.22 * v + (edge ? 0.12 : 0);
+          o.fillStyle = `rgb(${src[k] * lightK | 0},${src[k + 1] * lightK | 0},${src[k + 2] * lightK | 0})`;
+          o.fillRect(Math.floor(sx), Math.floor(sy), 1, 1);
+        }
+      }
+      sleeveCache.canvas = c; sleeveCache.id = deck.sleeveId;
+    }
+    ctx.drawImage(sleeveCache.canvas, 0, 0);
   }
 
   function drawSnow(l) {
@@ -1637,103 +1772,6 @@
     render();
   }
 
-  // ------------------------------------------------------------ audio (環境音: 風 + レコードのノイズ)
-  let audio = null;
-  function startAudio() {
-    const AC = window.AudioContext || window.webkitAudioContext;
-    if (!AC) return;
-    if (!audio) {
-      const ac = new AC();
-      const sr = ac.sampleRate, len = sr * 6;
-      // brown noise (wind)
-      const nb = ac.createBuffer(1, len, sr), d = nb.getChannelData(0);
-      let v = 0;
-      for (let i = 0; i < len; i++) { v = (v + 0.02 * (Math.random() * 2 - 1)) / 1.02; d[i] = v * 3.5; }
-      const drift = d[len - 1] - d[0];
-      for (let i = 0; i < len; i++) d[i] -= (drift * i) / len;
-      const wind = ac.createBufferSource(); wind.buffer = nb; wind.loop = true;
-      const lp = ac.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 420; lp.Q.value = 0.7;
-      const wg = ac.createGain(); wg.gain.value = 0.5;
-      const lfo = ac.createOscillator(); lfo.frequency.value = 0.07;
-      const lfoG = ac.createGain(); lfoG.gain.value = 0.22;
-      lfo.connect(lfoG).connect(wg.gain);
-      const lfo2 = ac.createOscillator(); lfo2.frequency.value = 0.031;
-      const lfo2G = ac.createGain(); lfo2G.gain.value = 180;
-      lfo2.connect(lfo2G).connect(lp.frequency);
-      wind.connect(lp).connect(wg);
-      // vinyl crackle
-      const cb = ac.createBuffer(1, len, sr), cd = cb.getChannelData(0);
-      for (let i = 0; i < len; i++) {
-        if (Math.random() < 0.00035) {
-          const amp = Math.random() * 0.7 + 0.1, n = 20 + ((Math.random() * 60) | 0);
-          for (let k = 0; k < n && i + k < len; k++) cd[i + k] += (Math.random() * 2 - 1) * amp * Math.exp(-k / 8);
-        }
-        cd[i] += (Math.random() * 2 - 1) * 0.004;
-      }
-      const crackle = ac.createBufferSource(); crackle.buffer = cb; crackle.loop = true;
-      const hp = ac.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 1200;
-      const cg = ac.createGain(); cg.gain.value = 0.16;
-      crackle.connect(hp).connect(cg);
-      const master = ac.createGain(); master.gain.value = 0;
-      wg.connect(master); cg.connect(master); master.connect(ac.destination);
-      wind.start(); crackle.start(); lfo.start(); lfo2.start();
-      audio = { ac, master };
-    }
-    audio.ac.resume();
-    const now = audio.ac.currentTime;
-    audio.master.gain.cancelScheduledValues(now);
-    audio.master.gain.setTargetAtTime(settings.snow === 2 ? 0.75 : 0.5, now, 0.8);
-  }
-  function stopAudio() {
-    if (!audio) return;
-    const now = audio.ac.currentTime;
-    audio.master.gain.cancelScheduledValues(now);
-    audio.master.gain.setTargetAtTime(0, now, 0.3);
-  }
-
-  // ------------------------------------------------------------ UI
-  const ui = document.getElementById('ui');
-  const hint = document.getElementById('hint');
-  let hideT = 0;
-  const showUI = (on) => {
-    ui.classList.toggle('hidden', !on);
-    clearTimeout(hideT);
-    if (on) hideT = setTimeout(() => showUI(false), 7000);
-  };
-  const refreshSeg = () => {
-    document.querySelectorAll('.seg').forEach((seg) => {
-      const key = seg.dataset.key;
-      seg.querySelectorAll('button').forEach((b) => b.setAttribute('aria-pressed', String(+b.dataset.v === settings[key])));
-    });
-  };
-  screenEl.addEventListener('click', (e) => {
-    if (ui.contains(e.target)) return;
-    hint.classList.add('gone');
-    showUI(ui.classList.contains('hidden'));
-    requestWakeLock();
-  });
-  ui.addEventListener('click', (e) => {
-    showUI(true);
-    const b = e.target.closest('.seg button');
-    if (!b) return;
-    const key = b.closest('.seg').dataset.key, v = +b.dataset.v;
-    settings[key] = v;
-    if (key === 'snow') { syncFlakes(); save(); if (settings.sound) startAudio(); }
-    if (key === 'sound') { if (v) startAudio(); else stopAudio(); }
-    refreshSeg();
-  });
-  document.getElementById('close').addEventListener('click', (e) => { e.stopPropagation(); showUI(false); });
-  const fsBtn = document.getElementById('fs');
-  const fsTarget = document.documentElement;
-  if (!(fsTarget.requestFullscreen || fsTarget.webkitRequestFullscreen)) fsBtn.style.display = 'none';
-  fsBtn.addEventListener('click', () => {
-    const doc = document;
-    if (doc.fullscreenElement || doc.webkitFullscreenElement) (doc.exitFullscreen || doc.webkitExitFullscreen).call(doc);
-    else (fsTarget.requestFullscreen || fsTarget.webkitRequestFullscreen).call(fsTarget);
-  });
-  setTimeout(() => hint.classList.add('gone'), 4000);
-  refreshSeg();
-
   // 画面をつけっぱなしにする（対応ブラウザのみ）
   let wakeLock = null;
   async function requestWakeLock() {
@@ -1752,6 +1790,29 @@
   if ('serviceWorker' in navigator && location.protocol.startsWith('http') && window.self === window.top) {
     window.addEventListener('load', () => { navigator.serviceWorker.register('sw.js').catch(() => {}); });
   }
+
+  // player.js から使う窓口
+  window.Scene = {
+    deck,
+    get snow() { return settings.snow; },
+    setSnow(v) { settings.snow = v; syncFlakes(); save(); },
+    // 画面上の点がレコードプレーヤー / ジャケットの上か
+    hit(clientX, clientY) {
+      if (!S) return null;
+      const r = cv.getBoundingClientRect();
+      const x = ((clientX - r.left) / r.width) * W, y = ((clientY - r.top) / r.height) * H;
+      const b = S.deckBox;
+      if (b && x >= b.x0 && x <= b.x1 && y >= b.y0 && y <= b.y1) return 'deck';
+      if (deck.sleeve && S.sleevePos) {
+        const sp = S.sleevePos, [vx, vy] = S.VP;
+        const x0 = vx + (sp.x0 - vx) / sp.zb, x1 = vx + (sp.x1 - vx) / sp.zb;
+        const y0 = vy + (sp.yb - sp.h - vy) / sp.zt, y1 = vy + (sp.yb - vy) / sp.zb;
+        if (x >= x0 - 2 && x <= x1 + 2 && y >= y0 - 2 && y <= y1 + 1) return 'sleeve';
+      }
+      return null;
+    },
+    wake: () => requestWakeLock(),
+  };
 
   layout();
   requestAnimationFrame(loop);
